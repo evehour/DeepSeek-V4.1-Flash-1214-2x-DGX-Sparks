@@ -16,10 +16,25 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # SERVE_DIP_GIB=2.0
 # MEMGUARD_GIB=2.0
 
+POOL_TOKENS=2097152
+FLOOR_GIB=3.5
+FLOOR_HARD_GIB=2.5
+SERVE_DIP_GIB=2.0
+PARALLEL=8
+SESSION_SLOTS=1
+SESSION_DISK_GIB=32
+SESSION_STAGING_MIB=64
+SESSION_CODEC=raw
+
+VISION_ON_WORKER=1
+
 # Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
 # SESSIONS=1
 # SESSION_SLOTS=1
 # SESSION_MARKS=1    # 0090 opt-in (default 0): optional extra system-prefix and long-prompt rewind snapshots
+# SESSION_DISK_GIB=64
+# SESSION_STAGING_MIB=64
+# SESSION_CODEC=raw
 
 # Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).
 # Set VISION_ON_WORKER=1 to run the sidecar on the worker over CX7 when the head Spark is tighter on RAM.

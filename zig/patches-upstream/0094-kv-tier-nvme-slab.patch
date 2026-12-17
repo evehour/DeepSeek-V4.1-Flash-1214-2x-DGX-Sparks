@@ -1,0 +1,539 @@
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index cabd079cd..2af746c60 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -36,6 +36,7 @@ pub const Options = struct {
+     /// TF_DSV41_SESSION_RAM_MIB (default 256)
+     ram_bytes: u64 = 256 << 20,
+     staging_mib: u32 = 128,
++    codec: sessions.codec.CodecKind = .raw,
+     skip_covered: bool = false,
+     delta: bool = false,
+     /// TF_DSV41_SESSION_SLOTS=1: the store with several live slots too (default off)
+@@ -71,6 +72,7 @@ pub fn optionsFromEnv() !Options {
+     if (try @import("sys").environment.read(?f64, "TF_DSV41_SESSION_RESIDENT_GIB", null)) |v| o.resident_bytes = @intFromFloat(v * (1 << 30));
+     if (try @import("sys").environment.read(?u64, "TF_DSV41_SESSION_RAM_MIB", null)) |v| o.ram_bytes = v << 20;
+     o.staging_mib = try @import("sys").environment.read(u32, "TF_DSV41_SESSION_STAGING_MIB", o.staging_mib);
++    o.codec = try sessions.codec.fromByte(try @import("sys").environment.read(u8, "TF_DSV41_SESSION_CODEC", @intFromEnum(o.codec)));
+     o.skip_covered = try flag("TF_DSV41_SESSION_SKIP_COVERED");
+     o.delta = try flag("TF_DSV41_SESSION_DELTA");
+     o.several = try flag("TF_DSV41_SESSION_SLOTS");
+@@ -189,10 +191,13 @@ pub const Sessions = struct {
+             const identity = @import("session_identity.zig");
+             const semantics = identity.semantics(.{ .config = f.cfg.*, .options = f.opts, .mode = pf.state(f).mode, .ds_blocks = shape.ds_blocks, .images = f.images, .image_bias = f.image_bias });
+             identity.bind(&h, checkpoint, layers, s.pieces, &semantics);
++            if (o.codec != .raw) h.update(&[_]u8{@intFromEnum(o.codec)});
+             var full: [32]u8 = undefined;
+             h.final(&full);
++            const kv_codec = try sessions.codec.resolve(o.codec);
+             // the staging set (TF_DSV41_SESSION_STAGING_MIB) in 8 MiB chunks: a park's or restore's host transient
+-            s.disk = try sessions.Disk.open(gpa, io, .{ .root = root, .compat = full[0..16].*, .rank = kx.rank, .world = kx.world, .budget = o.disk_budget, .fresh_start = false, .min_tokens = o.disk_min_tokens, .staging = @max(2, o.staging_mib / 8), .chunk = 8 << 20, .uring = o.uring });
++            s.disk = try sessions.Disk.open(gpa, io, .{ .root = root, .compat = full[0..16].*, .rank = kx.rank, .world = kx.world, .budget = o.disk_budget, .fresh_start = false, .min_tokens = o.disk_min_tokens, .staging = @max(2, o.staging_mib / 8), .chunk = 8 << 20, .uring = o.uring, .codec = kv_codec });
++            if (!quiet and f.comm.rank() == 0) std.log.scoped(.dsv41).info("sessions: NVMe tier staging={d}MiB codec={s} budget={d}GiB", .{ @max(2, o.staging_mib / 8) * 8, o.codec.name(), o.disk_budget >> 30 });
+         }
+         errdefer if (s.disk) |dd| dd.close();
+         s.store = try Store.init(gpa, io, &kx.pool, kx.dev.store(), s.disk, policy(o));
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 39d8151f6..732020583 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -73,6 +73,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_SESSION_RESIDENT", .scope = .dsv41, .kind = .u32, .blank_default = false, .forms = "a whole idle-chat residency count from 0 to 4294967295 (unset: unlimited; 0: none idle)" },
+             .{ .name = "TF_DSV41_SESSION_RAM_MIB", .scope = .dsv41, .kind = .u64, .empty_default_only = true, .forms = "a whole count 0..18446744073709551615 (default existing budget)" },
+             .{ .name = "TF_DSV41_SESSION_STAGING_MIB", .scope = .dsv41, .kind = .u32, .blank_default = false, .forms = "a whole session staging MiB count from 0 to 4294967295 (unset: 128)" },
++            .{ .name = "TF_DSV41_SESSION_CODEC", .scope = .dsv41, .kind = .word, .words = &.{ "raw", "mla_block_fp4", "mla_temporal_vq" }, .word_values = &.{ 0, 1, 2 }, .fold = true, .trim = " \t", .forms = "raw (Phase 1), mla_block_fp4 or mla_temporal_vq (Phase 2 reserved)" },
+             .{ .name = "TF_DSV41_SESSION_DISK_GIB", .scope = .dsv41, .kind = .real, .max = 17179869183, .empty_default_only = true, .forms = "a finite number from 0 to 17179869183 (default existing budget)" },
+             .{ .name = "TF_DSV41_SESSION_RESIDENT_GIB", .scope = .dsv41, .kind = .real, .max = 17179869183, .blank_default = false, .forms = "a finite nonnegative idle-resident byte budget in GiB (unset: unlimited; 0: none idle)" },
+             .{ .name = "TF_SESSIONS_DISK_URING", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (0 keeps the sequential chunk preads; unset or blank: batched reads on one io_uring)" },
+diff --git a/zig/src/sessions/codec.zig b/zig/src/sessions/codec.zig
+new file mode 100644
+index 000000000..aa622a2a7
+--- /dev/null
++++ b/zig/src/sessions/codec.zig
+@@ -0,0 +1,250 @@
++//! Pluggable KV page codec VTable and 64-byte SlotHeader for the O_DIRECT NVMe session tier.
++//! Phase 1 implements lossless raw pass-through (`CodecKind.raw`); Phase 2 codecs (`mla_block_fp4`,
++//! `mla_temporal_vq`) plug into the same VTable and header without changing on-disk layout or tier logic.
++
++const std = @import("std");
++
++pub const BLOCK_ALIGN: usize = 4096;
++pub const SLOT_MAGIC: u32 = 0x5446_4B56; // "TFKV"
++
++pub const CodecKind = enum(u8) {
++    raw = 0, // Phase 1: lossless pass-through
++    mla_block_fp4 = 1, // Phase 2 reserved: RoPE intact + FP8 latent -> 4-bit block
++    mla_temporal_vq = 2, // Phase 2 reserved: temporal block transform
++
++    pub fn name(self: CodecKind) []const u8 {
++        return switch (self) {
++            .raw => "raw",
++            .mla_block_fp4 => "mla_block_fp4",
++            .mla_temporal_vq => "mla_temporal_vq",
++        };
++    }
++};
++
++/// Resource class metadata: hybrid recurrent / snapshot / token-id state must remain lossless.
++pub const ResourceClass = enum(u8) {
++    full_kv = 0,
++    window = 1,
++    state = 2,
++};
++
++pub const SlotHeader = extern struct {
++    magic: u32 = SLOT_MAGIC,
++    codec: CodecKind = .raw,
++    resource_class: u8 = @intFromEnum(ResourceClass.full_kv),
++    reserved0: u16 = 0,
++    page_id: u32,
++    generation: u64,
++    raw_bytes: u32,
++    payload_bytes: u32,
++    digest: u64, // XxHash64 over canonical uncompressed page bytes
++    reserved1: [24]u8 = @splat(0),
++
++    comptime {
++        std.debug.assert(@sizeOf(SlotHeader) == 64);
++    }
++
++    pub fn validate(self: *const SlotHeader, expected_codec: CodecKind, expected_generation: u64, slot_stride: usize) !void {
++        if (self.magic != SLOT_MAGIC) return error.BadSlotMagic;
++        if (self.generation != expected_generation) return error.GenerationMismatch;
++        if (self.codec != expected_codec) return error.CodecMismatch;
++        if (@as(usize, @sizeOf(SlotHeader)) + self.payload_bytes > slot_stride) return error.PayloadTooLarge;
++    }
++};
++
++pub const KvPageCodec = struct {
++    ctx: *anyopaque,
++    kind: CodecKind,
++    vtable: *const VTable,
++
++    pub const VTable = struct {
++        maxEncodedBytes: *const fn (ctx: *anyopaque, raw_bytes: usize) usize,
++        encode: *const fn (
++            ctx: *anyopaque,
++            resource_class: ResourceClass,
++            src_page: []const u8,
++            dst_payload: []u8,
++            stream_handle: ?*anyopaque,
++        ) anyerror!usize,
++        decode: *const fn (
++            ctx: *anyopaque,
++            resource_class: ResourceClass,
++            src_payload: []const u8,
++            dst_page: []u8,
++            stream_handle: ?*anyopaque,
++        ) anyerror!void,
++    };
++
++    pub fn maxEncodedBytes(self: KvPageCodec, raw_bytes: usize) usize {
++        return self.vtable.maxEncodedBytes(self.ctx, raw_bytes);
++    }
++
++    pub fn slotStride(self: KvPageCodec, raw_bytes: usize) usize {
++        return std.mem.alignForward(usize, @sizeOf(SlotHeader) + self.maxEncodedBytes(raw_bytes), BLOCK_ALIGN);
++    }
++
++    pub fn encode(
++        self: KvPageCodec,
++        resource_class: ResourceClass,
++        src_page: []const u8,
++        dst_payload: []u8,
++        stream_handle: ?*anyopaque,
++    ) !usize {
++        return self.vtable.encode(self.ctx, resource_class, src_page, dst_payload, stream_handle);
++    }
++
++    pub fn decode(
++        self: KvPageCodec,
++        resource_class: ResourceClass,
++        src_payload: []const u8,
++        dst_page: []u8,
++        stream_handle: ?*anyopaque,
++    ) !void {
++        return self.vtable.decode(self.ctx, resource_class, src_payload, dst_page, stream_handle);
++    }
++};
++
++pub const RawPassThroughCodec = struct {
++    var singleton: u8 = 0;
++
++    const vtable: KvPageCodec.VTable = .{
++        .maxEncodedBytes = maxEncodedBytesFn,
++        .encode = encodeFn,
++        .decode = decodeFn,
++    };
++
++    pub fn codec() KvPageCodec {
++        return .{
++            .ctx = @ptrCast(&singleton),
++            .kind = .raw,
++            .vtable = &vtable,
++        };
++    }
++
++    fn maxEncodedBytesFn(_: *anyopaque, raw_bytes: usize) usize {
++        return raw_bytes;
++    }
++
++    fn encodeFn(
++        _: *anyopaque,
++        _: ResourceClass,
++        src_page: []const u8,
++        dst_payload: []u8,
++        _: ?*anyopaque,
++    ) anyerror!usize {
++        if (dst_payload.len < src_page.len) return error.BufferTooSmall;
++        if (src_page.ptr != dst_payload.ptr) {
++            @memcpy(dst_payload[0..src_page.len], src_page);
++        }
++        return src_page.len;
++    }
++
++    fn decodeFn(
++        _: *anyopaque,
++        _: ResourceClass,
++        src_payload: []const u8,
++        dst_page: []u8,
++        _: ?*anyopaque,
++    ) anyerror!void {
++        if (src_payload.len != dst_page.len) return error.BadEncodedLength;
++        if (src_payload.ptr != dst_page.ptr) {
++            @memcpy(dst_page, src_payload);
++        }
++    }
++};
++
++pub fn fromByte(b: u8) error{UnsupportedCodec}!CodecKind {
++    return switch (b) {
++        0 => .raw,
++        1 => .mla_block_fp4,
++        2 => .mla_temporal_vq,
++        else => error.UnsupportedCodec,
++    };
++}
++
++pub fn resolve(kind: CodecKind) error{UnsupportedCodec}!KvPageCodec {
++    return switch (kind) {
++        .raw => RawPassThroughCodec.codec(),
++        .mla_block_fp4, .mla_temporal_vq => error.UnsupportedCodec,
++    };
++}
++
++pub fn digestBytes(bytes: []const u8) u64 {
++    return std.hash.XxHash64.hash(0, bytes);
++}
++
++// --- Gate 1 Unit Tests ---
++
++test "SlotHeader geometry and 4KiB aligned slotStride for 1790-byte MLA tokens" {
++    const raw_codec = RawPassThroughCodec.codec();
++    try std.testing.expectEqual(@as(usize, 64), @sizeOf(SlotHeader));
++    const raw_page_bytes: usize = 512 * 1790; // 916,480 B (not 4096-aligned)
++    try std.testing.expectEqual(@as(usize, 916_480), raw_page_bytes);
++    try std.testing.expectEqual(@as(usize, 917_504), raw_codec.slotStride(raw_page_bytes));
++    try std.testing.expectEqual(@as(usize, 0), raw_codec.slotStride(raw_page_bytes) % BLOCK_ALIGN);
++}
++
++test "unaligned page round-trip, generation mismatch, and corruption detection" {
++    const gpa = std.testing.allocator;
++    const raw_codec = RawPassThroughCodec.codec();
++    const raw_page_bytes: usize = 512 * 1790;
++    const stride = raw_codec.slotStride(raw_page_bytes);
++
++    const src = try gpa.alloc(u8, raw_page_bytes);
++    defer gpa.free(src);
++    const dst = try gpa.alloc(u8, raw_page_bytes);
++    defer gpa.free(dst);
++    const slot_buf = try gpa.alignedAlloc(u8, .fromByteUnits(BLOCK_ALIGN), stride);
++    defer gpa.free(slot_buf);
++
++    var prng = std.Random.DefaultPrng.init(0xD541_0075);
++    const rand = prng.random();
++
++    for (0..8) |frame_idx| {
++        rand.bytes(src);
++        const gen: u64 = 100 + frame_idx;
++        const encoded_len = try raw_codec.encode(.full_kv, src, slot_buf[@sizeOf(SlotHeader)..], null);
++        try std.testing.expectEqual(raw_page_bytes, encoded_len);
++
++        const digest = digestBytes(src);
++        const hdr: SlotHeader = .{
++            .codec = raw_codec.kind,
++            .resource_class = @intFromEnum(ResourceClass.full_kv),
++            .page_id = @intCast(frame_idx),
++            .generation = gen,
++            .raw_bytes = @intCast(raw_page_bytes),
++            .payload_bytes = @intCast(encoded_len),
++            .digest = digest,
++        };
++        @memcpy(slot_buf[0..@sizeOf(SlotHeader)], std.mem.asBytes(&hdr));
++        @memset(slot_buf[@sizeOf(SlotHeader) + encoded_len ..], 0);
++
++        // Decode & verify bit-exact parity
++        var read_hdr: SlotHeader = undefined;
++        @memcpy(std.mem.asBytes(&read_hdr), slot_buf[0..@sizeOf(SlotHeader)]);
++        try read_hdr.validate(raw_codec.kind, gen, stride);
++        try raw_codec.decode(.full_kv, slot_buf[@sizeOf(SlotHeader) .. @sizeOf(SlotHeader) + read_hdr.payload_bytes], dst, null);
++        try std.testing.expectEqual(read_hdr.digest, digestBytes(dst));
++        try std.testing.expectEqualSlices(u8, src, dst);
++
++        // Stale generation must be rejected
++        try std.testing.expectError(error.GenerationMismatch, read_hdr.validate(raw_codec.kind, gen + 1, stride));
++
++        // 1-byte payload corruption must fail digest check
++        slot_buf[@sizeOf(SlotHeader) + 4097] ^= 0x01;
++        try raw_codec.decode(.full_kv, slot_buf[@sizeOf(SlotHeader) .. @sizeOf(SlotHeader) + read_hdr.payload_bytes], dst, null);
++        try std.testing.expect(digestBytes(dst) != read_hdr.digest);
++    }
++}
++
++test "Phase 2 reserved codecs are recognized in enum and rejected cleanly by resolve" {
++    try std.testing.expectEqual(CodecKind.raw, try fromByte(0));
++    try std.testing.expectEqual(CodecKind.mla_block_fp4, try fromByte(1));
++    try std.testing.expectEqual(CodecKind.mla_temporal_vq, try fromByte(2));
++    try std.testing.expectError(error.UnsupportedCodec, fromByte(99));
++
++    const c = try resolve(.raw);
++    try std.testing.expectEqual(CodecKind.raw, c.kind);
++    try std.testing.expectError(error.UnsupportedCodec, resolve(.mla_block_fp4));
++    try std.testing.expectError(error.UnsupportedCodec, resolve(.mla_temporal_vq));
++}
+diff --git a/zig/src/sessions/disk.zig b/zig/src/sessions/disk.zig
+index d5a30e0b8..40874bc42 100644
+--- a/zig/src/sessions/disk.zig
++++ b/zig/src/sessions/disk.zig
+@@ -10,6 +10,7 @@ const Staging = lanes_mod.Staging;
+ const Op = lanes_mod.Op;
+ const up = lanes_mod.up;
+ const disk_pages = @import("disk_pages.zig");
++const codec_mod = @import("codec.zig");
+ const format = @import("format.zig");
+ const Layout = format.Layout;
+ const Head = format.Head;
+@@ -46,6 +47,8 @@ pub const Options = struct {
+     fresh_start: bool = false,
+     /// Batched ids reads on one io_uring (disk_uring.readIds); TF_SESSIONS_DISK_URING=0 turns it off.
+     uring: bool = true,
++    /// Pluggable KV page codec (Phase 1: lossless raw pass-through).
++    codec: codec_mod.KvPageCodec = codec_mod.RawPassThroughCodec.codec(),
+ };
+ 
+ /// A piece of bounded state (rings, carries, taps): small, host bytes.
+@@ -132,6 +135,8 @@ pub const Stats = struct {
+     /// files of another format version a restart left on disk unread
+     old_format: u64 = 0,
+     evicted: u64 = 0,
++    direct_opens: u64 = 0,
++    buffered_opens: u64 = 0,
+ };
+ 
+ pub const Disk = struct {
+@@ -203,10 +208,14 @@ pub const Disk = struct {
+             var f2 = flags;
+             f2.DIRECT = true;
+             const rc = linux.openat(d.dir.handle, name, f2, 0o600);
+-            if (linux.errno(rc) == .SUCCESS) return .{ .fd = @intCast(rc), .direct = true };
++            if (linux.errno(rc) == .SUCCESS) {
++                d.stats.direct_opens += 1;
++                return .{ .fd = @intCast(rc), .direct = true };
++            }
+         }
+         const rc = linux.openat(d.dir.handle, name, flags, 0o600);
+         if (linux.errno(rc) != .SUCCESS) return if (linux.errno(rc) == .NOENT) error.FileNotFound else error.OpenFailed;
++        d.stats.buffered_opens += 1;
+         return .{ .fd = @intCast(rc), .direct = false };
+     }
+ 
+@@ -219,11 +228,11 @@ pub const Disk = struct {
+         for (src.families, 0..) |f, i| {
+             const pb: u32 = @intCast(f.pageBytes(src.page));
+             const k = @max(1, cap / pb);
+-            if (@as(u64, k) * pb > d.staging.size) return error.PageTooLarge;
++            if (@as(u64, k) * pb > d.staging.size or d.opts.codec.maxEncodedBytes(pb) > d.staging.size) return error.PageTooLarge;
+             try segs.append(d.gpa, .{ .name = format.segName(f.name), .kind = .pool, .family = @intCast(i), .nbytes = @as(u64, src.pages[i].len) * pb, .chunk = k * pb });
+         }
+         for (src.blobs) |b| try segs.append(d.gpa, .{ .name = format.segName(b.name), .kind = .blob, .family = 0, .nbytes = b.bytes.len, .chunk = cap });
+-        const head: Head = .{ .key = src.key, .base = src.base orelse @splat(0), .compat = d.opts.compat, .tag = src.tag, .kind = src.kind, .page = src.page, .world = d.opts.world, .rank = d.opts.rank, .first_page = src.first_page, .npages = src.npages, .nseg = 0, .ndigest = 0, .pos = src.pos };
++        const head: Head = .{ .key = src.key, .base = src.base orelse @splat(0), .compat = d.opts.compat, .tag = src.tag, .kind = src.kind, .page = src.page, .world = d.opts.world, .rank = d.opts.rank, .first_page = src.first_page, .npages = src.npages, .nseg = 0, .ndigest = 0, .codec = @intFromEnum(d.opts.codec.kind), .pos = src.pos };
+         var lay = try Layout.build(d.gpa, head, segs.items);
+         lay.head.charge = @import("disk_charge.zig").charge(src, d.opts.world, lay.head.total);
+         return lay;
+@@ -262,6 +271,8 @@ pub const Disk = struct {
+                         const pb: u32 = @intCast(src.families[s.family].pageBytes(src.page));
+                         const p0: usize = @intCast(at / pb);
+                         try src.store.read(s.family, src.pages[s.family][p0..][0 .. c.data / pb], buf);
++                        const encoded = try d.opts.codec.encode(.full_kv, buf, buf, null);
++                        if (encoded != buf.len) return error.CodecLengthMismatch;
+                     },
+                     _ => unreachable,
+                 }
+@@ -307,6 +318,7 @@ pub const Disk = struct {
+         var lay = try d.readHead(f.fd);
+         defer lay.deinit(d.gpa);
+         if (!std.mem.eql(u8, &lay.head.key, &ext.key) or lay.head.first_page != ext.first_page or lay.head.page != sink.page) return error.BadHeader;
++        if (lay.head.codec != @intFromEnum(d.opts.codec.kind)) return error.CodecMismatch;
+         var st: linux.Statx = undefined;
+         if (linux.errno(linux.statx(f.fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &st)) != .SUCCESS or st.size < lay.head.total) return error.Truncated;
+         var out: std.ArrayList(Blob) = .empty;
+@@ -383,8 +395,8 @@ pub const Disk = struct {
+     }
+ 
+     /// A checked pool chunk's pages that fall in [lo, hi) into the sink's pages.
+-    fn drain(d: *Disk, s: *const Seg, chunk: u32, data: []const u8, ext: Extent, sink: *const ReadSink) !void {
+-        _ = d;
++    fn drain(d: *Disk, s: *const Seg, chunk: u32, data: []u8, ext: Extent, sink: *const ReadSink) !void {
++        try d.opts.codec.decode(.full_kv, data, data, null);
+         const fam = sink.families[s.family];
+         const pb: u32 = @intCast(fam.pageBytes(sink.page));
+         const kpp = s.chunk / pb;
+diff --git a/zig/src/sessions/disk_test.zig b/zig/src/sessions/disk_test.zig
+index bef7b7a19..204524f4e 100644
+--- a/zig/src/sessions/disk_test.zig
++++ b/zig/src/sessions/disk_test.zig
+@@ -406,3 +406,93 @@ test "a restart keeps an older format's file byte for byte and still deletes a d
+     try testing.expectEqualSlices(u8, &old, try d.dir.readFile(io, old_name, &back));
+     try testing.expectError(error.FileNotFound, d.dir.openFile(io, bad_name, .{}));
+ }
++
++test "KvPageCodec VTable routes pool chunks on writeFile/readFile while keeping blobs lossless and rejecting codec mismatch" {
++    const gpa = testing.allocator;
++    const io = testing.io;
++    const codec_mod = @import("codec.zig");
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
++    defer gpa.free(root);
++
++    const XorCtx = struct {
++        encodes: usize = 0,
++        decodes: usize = 0,
++        fn maxEncoded(_: *anyopaque, raw_bytes: usize) usize {
++            return raw_bytes;
++        }
++        fn enc(ptr: *anyopaque, rc: codec_mod.ResourceClass, src: []const u8, dst: []u8, _: ?*anyopaque) anyerror!usize {
++            const self: *@This() = @ptrCast(@alignCast(ptr));
++            try testing.expectEqual(codec_mod.ResourceClass.full_kv, rc);
++            self.encodes += 1;
++            for (src, dst) |b, *o| o.* = b ^ 0xA5;
++            return src.len;
++        }
++        fn dec(ptr: *anyopaque, rc: codec_mod.ResourceClass, src: []const u8, dst: []u8, _: ?*anyopaque) anyerror!void {
++            const self: *@This() = @ptrCast(@alignCast(ptr));
++            try testing.expectEqual(codec_mod.ResourceClass.full_kv, rc);
++            self.decodes += 1;
++            for (src, dst) |b, *o| o.* = b ^ 0xA5;
++        }
++    };
++    const vt: codec_mod.KvPageCodec.VTable = .{ .maxEncodedBytes = XorCtx.maxEncoded, .encode = XorCtx.enc, .decode = XorCtx.dec };
++    var xor_ctx: XorCtx = .{};
++    const xor_codec: codec_mod.KvPageCodec = .{ .ctx = &xor_ctx, .kind = .mla_block_fp4, .vtable = &vt };
++
++    const fam = [_]pool_mod.Family{.{ .name = "comp.0", .ratio = 1, .row_bytes = 1790 }};
++    const lay = pool_mod.Layout{ .families = &fam, .page = 512 };
++    var p = try pool_mod.Pool.init(gpa, lay, 4 * 512, 1, 0);
++    defer p.deinit();
++    var hp = try @import("pagestore.zig").HostPool.init(gpa, &p);
++    defer hp.deinit();
++
++    // Fill page 1 (512 * 1790 = 916,480 B, unaligned to 4 KiB) with deterministic bytes
++    var prng = std.Random.DefaultPrng.init(0xC0DEC75);
++    prng.random().bytes(hp.pageOf(0, 1));
++    const orig = try gpa.dupe(u8, hp.pageOf(0, 1));
++    defer gpa.free(orig);
++
++    const key: [16]u8 = @splat(0x42);
++    const ids = [_]i32{ 1, 2, 3, 4 };
++    const blob_data = "state-must-stay-lossless";
++    const pages_src = [_][]const u32{&.{1}};
++    const blobs = [_]disk.Blob{.{ .name = "state", .bytes = blob_data, .owned = false }};
++
++    {
++        const d = try disk.Disk.open(gpa, io, .{ .root = root, .compat = @splat(9), .codec = xor_codec, .staging = 4, .chunk = 4 << 20 });
++        defer d.close();
++        _ = try d.writeFile(&.{
++            .key = key,
++            .tag = 1,
++            .page = 512,
++            .pos = 512,
++            .npages = 1,
++            .ids = &ids,
++            .store = hp.store(),
++            .families = &fam,
++            .pages = &pages_src,
++            .blobs = &blobs,
++        });
++        try testing.expect(xor_ctx.encodes >= 1);
++
++        // Read back into page 2 and verify bit-exact restore + untouched state blob
++        const pages_dst = [_][]const u32{&.{2}};
++        const sink: disk.ReadSink = .{ .page = 512, .world = 1, .rank = 0, .store = hp.store(), .families = &fam, .pages = &pages_dst };
++        var restored = (try d.readFile(.{ .key = key, .first_page = 0, .lo = 0, .hi = 1 }, &sink, true)).?;
++        defer restored.deinit(gpa);
++        try testing.expect(xor_ctx.decodes >= 1);
++        try testing.expectEqualSlices(u8, orig, hp.pageOf(0, 2));
++        try testing.expectEqual(@as(usize, 1), restored.blobs.len);
++        try testing.expectEqualStrings(blob_data, restored.blobs[0].bytes);
++    }
++
++    // Opening the same file with a different codec (.raw) must fail with CodecMismatch
++    {
++        const d_raw = try disk.Disk.open(gpa, io, .{ .root = root, .compat = @splat(9), .staging = 4, .chunk = 4 << 20 });
++        defer d_raw.close();
++        const pages_dst = [_][]const u32{&.{3}};
++        const sink: disk.ReadSink = .{ .page = 512, .world = 1, .rank = 0, .store = hp.store(), .families = &fam, .pages = &pages_dst };
++        try testing.expectError(error.CodecMismatch, d_raw.readFile(.{ .key = key, .first_page = 0, .lo = 0, .hi = 1 }, &sink, false));
++    }
++}
+diff --git a/zig/src/sessions/format.zig b/zig/src/sessions/format.zig
+index 994ee9ce5..330a9f1b3 100644
+--- a/zig/src/sessions/format.zig
++++ b/zig/src/sessions/format.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const Sha256 = std.crypto.hash.sha2.Sha256;
+ const up = @import("lanes.zig").up;
++const codec_mod = @import("codec.zig");
+ 
+ pub const magic = "TFSESS02".*;
+ pub const version: u32 = 3;
+@@ -30,7 +31,8 @@ pub const Head = extern struct {
+     npages: u32,
+     nseg: u32,
+     ndigest: u32,
+-    _pad: u32 = 0,
++    codec: u8 = 0,
++    _pad: [3]u8 = .{ 0, 0, 0 },
+     pos: u64,
+     total: u64 = 0,
+     charge: u64 = 0,
+@@ -138,6 +140,7 @@ pub const Layout = struct {
+         @memcpy(std.mem.asBytes(&h), bytes[0..@sizeOf(Head)]);
+         if (!std.mem.eql(u8, &h.magic, &magic)) return error.BadHeader;
+         if (h.version != version) return error.UnsupportedSessionVersion;
++        _ = codec_mod.fromByte(h.codec) catch return error.UnsupportedCodec;
+         const want = @sizeOf(Head) + @as(u64, h.nseg) * @sizeOf(Seg) + @as(u64, h.ndigest) * @sizeOf(Digest32);
+         if (h.head_bytes != want or bytes.len < want) return error.BadHeader;
+         var check: [32]u8 = undefined;
+diff --git a/zig/src/sessions/sessions.zig b/zig/src/sessions/sessions.zig
+index 3306a4aa0..7dcc24dce 100644
+--- a/zig/src/sessions/sessions.zig
++++ b/zig/src/sessions/sessions.zig
+@@ -11,6 +11,7 @@ pub const PageStore = pagestore.PageStore;
+ pub const HostPool = pagestore.HostPool;
+ pub const prefix = @import("prefix.zig");
+ pub const lanes = @import("lanes.zig");
++pub const codec = @import("codec.zig");
+ pub const format = @import("format.zig");
+ pub const disk = @import("disk.zig");
+ pub const Disk = disk.Disk;
+@@ -31,6 +32,7 @@ test {
+     _ = pagestore;
+     _ = prefix;
+     _ = lanes;
++    _ = codec;
+     _ = format;
+     _ = disk;
+     _ = jobs;
